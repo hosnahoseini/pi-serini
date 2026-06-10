@@ -11,7 +11,11 @@ import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 
 import { attachJsonlLineReader } from "../runtime/jsonl";
-import { buildAnseriniBm25TcpExtensionConfig } from "../pi-search/config";
+import {
+  buildAnseriniBm25TcpExtensionConfig,
+  buildHttpJsonExtensionConfig,
+  type PiSearchExtensionConfig,
+} from "../pi-search/config";
 import {
   extractPiSearchFailureMetadata,
   extractPreviewedDocidsFromPiSearchToolDetails,
@@ -94,19 +98,59 @@ type PersistedRunSetup = {
   bm25Threads?: string;
   maxShardAttempts?: string;
   shardRetryMode?: string;
+  searchBackendKind?: string;
+  searchBackendId?: string;
+  searcherType?: string;
+  rerankerType?: string;
+  refinerMode?: string;
+  selectRefiner?: string;
+  rerankerModel?: string;
+  rerankerBaseUrl?: string;
+  rerankerPromptMode?: string;
+  firstStageK?: string;
+  windowSize?: string;
+  candidateMaxTokens?: string;
+  reasoningTokenBudget?: string;
+  rerankerReasoningEffort?: string;
 };
 
 type RunPiOptions = {
   piBinary: string;
   model: string;
   thinking: string;
-  extensionPath: string;
+  extensionPath?: string;
   prompt: string;
   queryId: string;
   timeoutSeconds: number;
   isolatedAgentDir: string;
   extraEnv?: Record<string, string>;
 };
+
+const FINALIZATION_EVIDENCE_MAX_CHARS = 24_000;
+
+function formatFinalizationPrompt(query: string, normalizedResults: NormalizedResult[]): string {
+  const evidence = normalizedResults
+    .filter((item) => item.type === "tool_call")
+    .map((item) => {
+      const toolName = item.tool_name ?? "tool";
+      return `[${toolName}]\n${item.output}`;
+    })
+    .join("\n\n")
+    .slice(-FINALIZATION_EVIDENCE_MAX_CHARS);
+
+  return `Answer the question using only the research transcript below. Do not call tools.
+
+Your response must use exactly this format:
+Explanation: {brief explanation with supporting docids in square brackets when available}
+Exact Answer: {concise final answer}
+Confidence: {number from 0% to 100%}
+
+Question:
+${query}
+
+Research transcript:
+${evidence || "(No useful evidence was retrieved. Give the best answer supported by the available context.)"}`;
+}
 
 type Bm25RpcConnection = {
   env: Record<string, string>;
@@ -116,6 +160,13 @@ type Bm25RpcConnection = {
     initMs?: number;
   };
   stop: () => Promise<void>;
+};
+
+type PiSearchBackendRuntime = {
+  extensionConfig: PiSearchExtensionConfig;
+  extraEnv: Record<string, string>;
+  description: string;
+  kind: "anserini-bm25" | "http-json";
 };
 
 type BenchmarkProgressEvent = {
@@ -151,6 +202,96 @@ class QueryExecutionFailure extends Error {
 
 const DEFAULT_BENCHMARK_ID = getDefaultBenchmarkId();
 const DEFAULT_INDEX_PATH = resolveBenchmarkConfig({ benchmarkId: DEFAULT_BENCHMARK_ID }).indexPath;
+
+function readTrimmedEnv(name: string): string | undefined {
+  const value = process.env[name]?.trim();
+  return value ? value : undefined;
+}
+
+function envFlag(name: string, fallback: boolean): boolean {
+  const value = readTrimmedEnv(name);
+  if (!value) return fallback;
+  return value === "1" || value.toLowerCase() === "true";
+}
+
+function resolveSearchBackendKind(): "anserini-bm25" | "http-json" {
+  const explicitKind = readTrimmedEnv("PI_SERINI_SEARCH_BACKEND_KIND");
+  if (explicitKind === "http-json") {
+    return "http-json";
+  }
+  if (explicitKind && explicitKind !== "anserini-bm25") {
+    throw new Error(
+      `Unsupported PI_SERINI_SEARCH_BACKEND_KIND=${explicitKind}. Expected anserini-bm25 or http-json.`,
+    );
+  }
+  if (readTrimmedEnv("PI_SERINI_HTTP_SEARCH_URL") || readTrimmedEnv("PI_SERINI_HTTP_READ_URL")) {
+    return "http-json";
+  }
+  return "anserini-bm25";
+}
+
+function resolveEffectiveIndexPath(defaultIndexPath: string): string {
+  if (resolveSearchBackendKind() === "http-json") {
+    return resolve(readTrimmedEnv("PI_SERINI_INDEX_PATH") ?? defaultIndexPath);
+  }
+  return resolve(readTrimmedEnv("PI_BM25_INDEX_PATH") ?? defaultIndexPath);
+}
+
+function buildPiSearchBackendRuntime(options: {
+  bm25RpcEndpoint?: Bm25RpcConnection["endpoint"];
+  queryId?: string;
+}): PiSearchBackendRuntime {
+  const backendKind = resolveSearchBackendKind();
+  if (backendKind === "http-json") {
+    const searchUrl = readTrimmedEnv("PI_SERINI_HTTP_SEARCH_URL");
+    const readDocumentUrl = readTrimmedEnv("PI_SERINI_HTTP_READ_URL");
+    if (!searchUrl || !readDocumentUrl) {
+      throw new Error(
+        "HTTP backend mode requires PI_SERINI_HTTP_SEARCH_URL and PI_SERINI_HTTP_READ_URL.",
+      );
+    }
+    const backendId = readTrimmedEnv("PI_SERINI_HTTP_BACKEND_ID") ?? "pi-serini-http-json";
+    return {
+      kind: "http-json",
+      extensionConfig: buildHttpJsonExtensionConfig({
+        capabilities: {
+          backendId,
+          supportsScore: envFlag("PI_SERINI_HTTP_SUPPORTS_SCORE", false),
+          supportsSnippets: envFlag("PI_SERINI_HTTP_SUPPORTS_SNIPPETS", false),
+          supportsExactTotalHits: envFlag("PI_SERINI_HTTP_SUPPORTS_EXACT_TOTAL_HITS", true),
+          maxPageSize: readTrimmedEnv("PI_SERINI_HTTP_MAX_PAGE_SIZE")
+            ? Number.parseInt(readTrimmedEnv("PI_SERINI_HTTP_MAX_PAGE_SIZE") as string, 10)
+            : undefined,
+          maxReadLimit: readTrimmedEnv("PI_SERINI_HTTP_MAX_READ_LIMIT")
+            ? Number.parseInt(readTrimmedEnv("PI_SERINI_HTTP_MAX_READ_LIMIT") as string, 10)
+            : undefined,
+        },
+        searchUrl,
+        readDocumentUrl,
+        queryId: options.queryId,
+      }),
+      extraEnv: {},
+      description: `HTTP JSON backend ${backendId} (${searchUrl})`,
+    };
+  }
+
+  if (!options.bm25RpcEndpoint) {
+    throw new Error("Missing BM25 RPC endpoint for Anserini BM25 backend.");
+  }
+
+  return {
+    kind: "anserini-bm25",
+    extensionConfig: buildAnseriniBm25TcpExtensionConfig({
+      host: options.bm25RpcEndpoint.host,
+      port: options.bm25RpcEndpoint.port,
+    }),
+    extraEnv: {
+      PI_BM25_RPC_HOST: options.bm25RpcEndpoint.host,
+      PI_BM25_RPC_PORT: String(options.bm25RpcEndpoint.port),
+    },
+    description: `Anserini BM25 RPC ${options.bm25RpcEndpoint.host}:${options.bm25RpcEndpoint.port}`,
+  };
+}
 
 function getExternalBm25RpcConnection(): Bm25RpcConnection | null {
   const host = process.env.PI_BM25_RPC_HOST?.trim();
@@ -238,7 +379,9 @@ function parseArgs(argv: string[]) {
     querySetId: out.querySet,
     queryPath: out.query,
     qrelsPath: out.qrels,
-    indexPath: process.env.PI_BM25_INDEX_PATH?.trim() || undefined,
+    indexPath: resolveEffectiveIndexPath(
+      process.env.PI_BM25_INDEX_PATH?.trim() || DEFAULT_INDEX_PATH,
+    ),
   });
   const piSearchPromptVariant = (out.promptVariant ??
     benchmarkConfig.benchmark.piSearchPromptVariant) as PiSearchPromptVariant;
@@ -939,7 +1082,7 @@ function appendBenchmarkProgressEvent(event: BenchmarkProgressEvent): void {
 }
 
 function resolveEnvValue(name: string, fallback?: string): string | undefined {
-  const value = process.env[name]?.trim();
+  const value = readTrimmedEnv(name);
   if (value) {
     return value;
   }
@@ -969,6 +1112,20 @@ function buildPersistedRunSetup(args: {
     bm25Threads: resolveEnvValue("PI_BM25_THREADS", "1"),
     maxShardAttempts: resolveEnvValue("MAX_SHARD_ATTEMPTS"),
     shardRetryMode: resolveEnvValue("SHARD_RETRY_MODE"),
+    searchBackendKind: resolveEnvValue("PI_SERINI_SEARCH_BACKEND_KIND", "anserini-bm25"),
+    searchBackendId: resolveEnvValue("PI_SERINI_HTTP_BACKEND_ID"),
+    searcherType: resolveEnvValue("PI_SERINI_SEARCHER_TYPE", "bm25"),
+    rerankerType: resolveEnvValue("PI_SERINI_RERANKER_TYPE"),
+    refinerMode: resolveEnvValue("PI_SERINI_REFINER_MODE"),
+    selectRefiner: resolveEnvValue("PI_SERINI_SELECT_REFINER"),
+    rerankerModel: resolveEnvValue("PI_SERINI_RERANKER_MODEL"),
+    rerankerBaseUrl: resolveEnvValue("PI_SERINI_RERANKER_BASE_URL"),
+    rerankerPromptMode: resolveEnvValue("PI_SERINI_RERANKER_PROMPT_MODE"),
+    firstStageK: resolveEnvValue("PI_SERINI_FIRST_STAGE_K"),
+    windowSize: resolveEnvValue("PI_SERINI_WINDOW_SIZE"),
+    candidateMaxTokens: resolveEnvValue("PI_SERINI_CANDIDATE_MAX_TOKENS"),
+    reasoningTokenBudget: resolveEnvValue("PI_SERINI_REASONING_TOKEN_BUDGET"),
+    rerankerReasoningEffort: resolveEnvValue("PI_SERINI_RERANKER_REASONING_EFFORT"),
   };
 }
 
@@ -1000,13 +1157,26 @@ async function main() {
     totalGold: 0,
     statusCounts: {},
   };
-  process.env.PI_BM25_INDEX_PATH = args.indexPath;
+  const backendKind = resolveSearchBackendKind();
+  if (backendKind === "anserini-bm25") {
+    process.env.PI_BM25_INDEX_PATH = args.indexPath;
+  }
   console.log(`Using isolated PI_CODING_AGENT_DIR=${isolatedAgentDir}`);
   console.log(`Using benchmark=${args.benchmarkId}`);
   console.log(`Using querySet=${args.querySetId}`);
   console.log(`Using thinking level=${args.thinking}`);
   console.log(`Using qrels=${args.qrelsPath}`);
   console.log(`Using indexPath=${args.indexPath}`);
+  console.log(`Using searchBackendKind=${backendKind}`);
+  if (readTrimmedEnv("PI_SERINI_SEARCHER_TYPE")) {
+    console.log(`Using searcherType=${readTrimmedEnv("PI_SERINI_SEARCHER_TYPE")}`);
+  }
+  if (readTrimmedEnv("PI_SERINI_RERANKER_TYPE")) {
+    console.log(`Using rerankerType=${readTrimmedEnv("PI_SERINI_RERANKER_TYPE")}`);
+  }
+  if (readTrimmedEnv("PI_SERINI_REFINER_MODE")) {
+    console.log(`Using refinerMode=${readTrimmedEnv("PI_SERINI_REFINER_MODE")}`);
+  }
   console.log(`Using timeoutSeconds=${args.timeoutSeconds}`);
   console.log(`Using promptVariant=${args.piSearchPromptVariant}`);
   if (benchmarkManifestSnapshot.git_commit_short) {
@@ -1050,17 +1220,25 @@ async function main() {
     },
   });
 
-  const bm25RpcConnection = await getBm25RpcConnection(process.cwd());
-  const bm25RpcEnv = bm25RpcConnection.env;
-  const bm25RpcEndpoint = bm25RpcConnection.endpoint;
-  if (typeof bm25RpcEndpoint.initMs === "number") {
-    console.log(
-      `Using shared BM25 RPC daemon at ${bm25RpcEnv.PI_BM25_RPC_HOST}:${bm25RpcEnv.PI_BM25_RPC_PORT} init_ms=${bm25RpcEndpoint.initMs.toFixed(1)}`,
-    );
+  const bm25RpcConnection =
+    backendKind === "anserini-bm25" ? await getBm25RpcConnection(process.cwd()) : null;
+  const backendRuntime = buildPiSearchBackendRuntime({
+    bm25RpcEndpoint: bm25RpcConnection?.endpoint,
+  });
+  if (bm25RpcConnection) {
+    const bm25RpcEnv = bm25RpcConnection.env;
+    const bm25RpcEndpoint = bm25RpcConnection.endpoint;
+    if (typeof bm25RpcEndpoint.initMs === "number") {
+      console.log(
+        `Using shared BM25 RPC daemon at ${bm25RpcEnv.PI_BM25_RPC_HOST}:${bm25RpcEnv.PI_BM25_RPC_PORT} init_ms=${bm25RpcEndpoint.initMs.toFixed(1)}`,
+      );
+    } else {
+      console.log(
+        `Using external BM25 RPC daemon at ${bm25RpcEnv.PI_BM25_RPC_HOST}:${bm25RpcEnv.PI_BM25_RPC_PORT}`,
+      );
+    }
   } else {
-    console.log(
-      `Using external BM25 RPC daemon at ${bm25RpcEnv.PI_BM25_RPC_HOST}:${bm25RpcEnv.PI_BM25_RPC_PORT}`,
-    );
+    console.log(`Using ${backendRuntime.description}`);
   }
 
   try {
@@ -1106,10 +1284,6 @@ async function main() {
       const queryStartedAt = Date.now();
       let run: BenchmarkRun;
       try {
-        const piSearchExtensionConfig = buildAnseriniBm25TcpExtensionConfig({
-          host: bm25RpcEndpoint.host,
-          port: bm25RpcEndpoint.port,
-        });
         const phase = await runPiOnce({
           piBinary: args.piBinary,
           model: args.model,
@@ -1120,12 +1294,42 @@ async function main() {
           timeoutSeconds: args.timeoutSeconds,
           isolatedAgentDir,
           extraEnv: {
-            ...bm25RpcEnv,
-            PI_SEARCH_EXTENSION_CONFIG: JSON.stringify(piSearchExtensionConfig),
+            ...backendRuntime.extraEnv,
+            PI_SEARCH_EXTENSION_CONFIG: JSON.stringify(
+              backendKind === "http-json"
+                ? buildPiSearchBackendRuntime({ queryId }).extensionConfig
+                : backendRuntime.extensionConfig,
+            ),
           },
           rawEventsPath,
           stderrPath,
         });
+        if (!phase.state.finalAssistantText && !phase.timedOut) {
+          console.log(
+            `[${index + 1}/${queries.length}] Query ${queryId} ended without a final answer; running no-tools finalization pass`,
+          );
+          const finalization = await runPiOnce({
+            piBinary: args.piBinary,
+            model: args.model,
+            thinking: args.thinking,
+            prompt: formatFinalizationPrompt(query, phase.normalizedResults),
+            queryId: `${queryId}:finalize`,
+            timeoutSeconds: Math.min(args.timeoutSeconds, 120),
+            isolatedAgentDir,
+            extraEnv: backendRuntime.extraEnv,
+            rawEventsPath: rawEventsPath.replace(/\.jsonl$/, ".finalize.jsonl"),
+            stderrPath: stderrPath.replace(/\.log$/, ".finalize.log"),
+          });
+          if (finalization.state.finalAssistantText) {
+            phase.state.finalAssistantText = finalization.state.finalAssistantText;
+          }
+          phase.state.assistantTurns += finalization.state.assistantTurns;
+          phase.state.sawAgentEnd ||= finalization.state.sawAgentEnd;
+          phase.stderrTail = [phase.stderrTail, finalization.stderrTail]
+            .filter((text) => text.trim())
+            .join("\n");
+          phase.elapsedSeconds += finalization.elapsedSeconds;
+        }
         run = finalizeRun(
           queryId,
           query,
@@ -1205,7 +1409,7 @@ async function main() {
       console.log(`[${index + 1}/${queries.length}] Saved stderr to ${stderrPath}`);
     }
   } finally {
-    await bm25RpcConnection.stop();
+    await bm25RpcConnection?.stop();
   }
 
   const finalRunning = formatRunningRecall(runningRecall);

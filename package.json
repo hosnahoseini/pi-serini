@@ -21,6 +21,7 @@
     "run:benchmark:query-set:sharded-shared-bm25": "npx tsx src/orchestration/query_set_sharded_shared_bm25.ts",
     "run:benchmark:query-set:shared": "npm run run:benchmark:query-set:shared-bm25 --",
     "run:benchmark:query-set:sharded": "npm run run:benchmark:query-set:sharded-shared-bm25 --",
+    "run:benchmark:retrieval-variant": "bash scripts/run_retrieval_variant.sh",
     "run:benchmark:shared": "npx tsx src/legacy/launch_shared_bm25_benchmark_entry.ts",
     "run:browsecomp-plus:slice": "npx tsx src/legacy/browsecomp_compat_entry.ts --mode run",
     "run:browsecomp-plus:slice:shared": "npx tsx src/legacy/browsecomp_compat_entry.ts --mode shared",

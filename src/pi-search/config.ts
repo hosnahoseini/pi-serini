@@ -51,6 +51,14 @@ const PiSearchHttpJsonBackendConfigSchema = Type.Object(
       },
       { additionalProperties: false },
     ),
+    requestContext: Type.Optional(
+      Type.Object(
+        {
+          queryId: Type.String({ minLength: 1 }),
+        },
+        { additionalProperties: false },
+      ),
+    ),
   },
   { additionalProperties: false },
 );
@@ -142,6 +150,7 @@ export function buildHttpJsonExtensionConfig(options: {
   };
   searchUrl: string;
   readDocumentUrl: string;
+  queryId?: string;
 }): PiSearchExtensionConfig {
   return {
     backend: {
@@ -151,6 +160,7 @@ export function buildHttpJsonExtensionConfig(options: {
         searchUrl: options.searchUrl,
         readDocumentUrl: options.readDocumentUrl,
       },
+      requestContext: options.queryId ? { queryId: options.queryId } : undefined,
     },
   };
 }

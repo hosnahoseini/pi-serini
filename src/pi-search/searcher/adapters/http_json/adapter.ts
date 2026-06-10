@@ -75,7 +75,10 @@ export class HttpJsonSearchBackend implements PiSearchBackend {
       this.capabilities.backendId,
       "search",
       this.config.endpoints.searchUrl,
-      request,
+      {
+        ...request,
+        ...this.config.requestContext,
+      },
       signal,
     );
     return parseSearchBackendSearchResponse(text);

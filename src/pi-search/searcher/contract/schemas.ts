@@ -24,6 +24,7 @@ export const SearchBackendCapabilitiesSchema = Type.Object(
 export const SearchBackendSearchRequestSchema = Type.Object(
   {
     query: Type.String({ minLength: 1 }),
+    queryId: Type.Optional(Type.String({ minLength: 1 })),
     offset: Type.Optional(Type.Number({ minimum: 1 })),
     limit: Type.Number({ minimum: 1 }),
   },
